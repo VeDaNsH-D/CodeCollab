@@ -666,3 +666,902 @@
 
     <script src="/socket.io/socket.io.js"></script>
     <script>
+    // ========== DOM ELEMENTS ==========
+        const elements = {
+            userName: document.getElementById("userName"),
+            roomInput: document.getElementById("roomInput"),
+            joinRoomBtn: document.getElementById("joinRoomBtn"),
+            startVideoBtn: document.getElementById("startVideoBtn"),
+            leaveVideoBtn: document.getElementById("leaveVideoBtn"),
+            leaveVideoBtn2: document.getElementById("leaveVideoBtn2"),
+            codeEditor: document.getElementById("codeEditor"),
+            outputContent: document.getElementById("outputContent"),
+            clearOutputBtn: document.getElementById("clearOutputBtn"),
+            languageSelect: document.getElementById("languageSelect"),
+            newFileBtn: document.getElementById("newFileBtn"),
+            runCodeBtn: document.getElementById("runCodeBtn"),
+            downloadCodeBtn: document.getElementById("downloadCodeBtn"),
+            muteBtn: document.getElementById("muteBtn"),
+            videoBtn: document.getElementById("videoBtn"),
+            screenBtn: document.getElementById("screenBtn"),
+            muteVideoBtn: document.getElementById("muteVideoBtn"),
+            videoToggleBtn: document.getElementById("videoToggleBtn"),
+            usersList: document.getElementById("usersList"),
+            chatMessages: document.getElementById("chatMessages"),
+            chatInput: document.getElementById("chatInput"),
+            sendChatButton: document.getElementById("sendChatButton"),
+            editorTabs: document.getElementById("editorTabs"),
+            connectionStatus: document.getElementById("connectionStatus"),
+            currentFileName: document.getElementById("currentFileName"),
+            videoArea: document.getElementById("videoArea"),
+            localVideo: document.getElementById("localVideo")
+        };
+
+        const socket = io();
+        let currentRoom = null;
+        let currentUserName = null;
+        let localStream = null;
+        let isMuted = false;
+        let isVideoOff = false;
+        let isAIProcessing = false;
+        const peerConnections = {};
+        const remoteStreams = {};
+        const userCursors = new Map();
+        let lastCursorPosition = 0;
+        let myColor = "#ff6b6b";
+
+        // File management
+        let files = {
+            main: {
+                content: `// Start coding collaboratively!
+// Your teammates will see changes in real-time
+
+function welcome() {
+  console.log('Hello, world!');
+}
+
+welcome();`,
+                language: "js",
+                unsavedChanges: false,
+                output: "",
+                input: "",
+            },
+        };
+        let currentFile = "main";
+        let roomUsers = [];
+
+        // ========== INIT & EVENT LISTENERS ==========
+        function init() {
+            elements.codeEditor.value = files[currentFile].content;
+            elements.languageSelect.value = files[currentFile].language;
+            setupEventListeners();
+
+            // Set random room ID for convenience
+            elements.roomInput.value = 'room-' + Math.floor(Math.random() * 1000);
+            elements.userName.value = 'User-' + Math.floor(Math.random() * 1000);
+
+            // Create cursor container
+            const cursorContainer = document.createElement("div");
+            cursorContainer.id = "cursor-container";
+            elements.codeEditor.parentNode.style.position = "relative";
+            elements.codeEditor.parentNode.appendChild(cursorContainer);
+        }
+
+        // ========== EVENT LISTENERS ==========
+        function setupEventListeners() {
+            // Room controls
+            elements.joinRoomBtn.addEventListener("click", joinRoom);
+            elements.startVideoBtn.addEventListener("click", startVideoCall);
+            elements.leaveVideoBtn.addEventListener("click", leaveVideoCall);
+            elements.leaveVideoBtn2.addEventListener("click", leaveVideoCall);
+
+            // Editor controls
+            elements.codeEditor.addEventListener("input", handleCodeChange);
+            elements.codeEditor.addEventListener("click", updateCursorPosition);
+            elements.codeEditor.addEventListener("keyup", updateCursorPosition);
+            elements.clearOutputBtn.addEventListener("click", clearOutput);
+            elements.languageSelect.addEventListener("change", handleLanguageChange);
+            elements.newFileBtn.addEventListener("click", addNewTab);
+            elements.runCodeBtn.addEventListener("click", runCode);
+            elements.downloadCodeBtn.addEventListener("click", downloadCode);
+
+            // AI controls
+            document.querySelectorAll(".ai-buttons button").forEach((btn) => {
+                btn.addEventListener("click", (e) => {
+                    const action = e.target.dataset.action;
+                    aiAction(action);
+                });
+            });
+
+            // Video controls
+            elements.muteBtn.addEventListener("click", toggleMute);
+            elements.videoBtn.addEventListener("click", toggleVideo);
+            elements.screenBtn.addEventListener("click", shareScreen);
+            elements.muteVideoBtn.addEventListener("click", toggleMute);
+            elements.videoToggleBtn.addEventListener("click", toggleVideo);
+
+            // Chat controls
+            elements.sendChatButton.addEventListener("click", sendChatMessage);
+            elements.chatInput.addEventListener("keypress", (e) => {
+                if (e.key === "Enter") sendChatMessage();
+            });
+
+            // Socket.io events
+            socket.on("connect", handleSocketConnect);
+            socket.on("disconnect", handleSocketDisconnect);
+            socket.on("room-state", handleRoomState);
+            socket.on("user-joined", handleUserJoined);
+            socket.on("user-left", handleUserLeft);
+            socket.on("code-update", handleCodeUpdate);
+            socket.on("chat-message", handleChatMessage);
+            socket.on("ai-response", handleAIResponse);
+            socket.on("webrtc-offer", handleWebRTCOffer);
+            socket.on("webrtc-answer", handleWebRTCAnswer);
+            socket.on("ice-candidate", handleICECandidate);
+            socket.on("user-cursor-move", handleUserCursorMove);
+            socket.on("user-video-update", handleUserVideoUpdate);
+            socket.on("user-color", (payload) => {
+                myColor = payload.color;
+            });
+        }
+
+        // ========== ROOM MANAGEMENT ==========
+        function joinRoom() {
+            const roomId = elements.roomInput.value.trim();
+            const userName = elements.userName.value.trim();
+            
+            if (!roomId || !userName) {
+                alert("Please enter both room name and your name");
+                return;
+            }
+            
+            currentRoom = roomId;
+            currentUserName = userName;
+            socket.emit("join-room", { roomId, userName });
+            elements.joinRoomBtn.innerHTML = `<i class="fas fa-door-closed"></i> In Room: ${roomId}`;
+            elements.joinRoomBtn.disabled = true;
+            elements.startVideoBtn.disabled = false;
+            addChatMessage(`📍 You joined room: ${roomId}`, "system");
+        }
+
+        // ========== USERS, MULTI-CURSOR ==========
+        function handleRoomState(data) {
+            // Update UI with room state
+            currentRoom = data.roomId;
+            updateUsersList(data.users);
+            
+            // Update files if any
+            if (data.files) {
+                files = data.files;
+                updateFileTabs();
+                
+                if (data.currentFile) {
+                    switchToFile(data.currentFile);
+                }
+            }
+            
+            addChatMessage(`Joined room: ${data.roomId}`, "system");
+        }
+
+        function handleUserJoined(data) {
+            addChatMessage(`${data.userName} joined the room`, "system");
+            addUserToList(data);
+        }
+
+        function handleUserLeft(data) {
+            addChatMessage(`${data.userName} left the room`, "system");
+            removeUserFromList(data.userId);
+            
+            // Remove user cursor
+            removeUserCursor(data.userId);
+            
+            // Clean up peer connection
+            if (peerConnections[data.userId]) {
+                peerConnections[data.userId].close();
+                delete peerConnections[data.userId];
+            }
+            
+            // Remove remote video
+            const remoteVideo = document.getElementById(`remoteVideo-${data.userId}`);
+            if (remoteVideo) {
+                remoteVideo.parentElement.remove();
+            }
+        }
+
+        function updateUsersList(users) {
+            elements.usersList.innerHTML = "";
+            
+            // Add current user
+            addUserToList({
+                userId: socket.id,
+                userName: currentUserName,
+                hasVideo: false,
+                isOnline: true
+            });
+            
+            // Add other users
+            if (users && users.length) {
+                users.forEach(user => {
+                    if (user.userId !== socket.id) {
+                        addUserToList(user);
+                    }
+                });
+            }
+        }
+
+        function addUserToList(user) {
+            const userElement = document.createElement("div");
+            userElement.className = "user-item";
+            userElement.dataset.userId = user.userId;
+            
+            userElement.innerHTML = `
+                <div class="user-avatar">${user.userName.charAt(0)}</div>
+                <div class="user-details">
+                    <div class="user-name">${user.userName}</div>
+                    <div class="user-status ${user.isOnline ? 'online' : ''}">${user.isOnline ? 'Online' : 'Offline'}</div>
+                </div>
+                <div class="user-actions">
+                    <i class="fas fa-video" style="display: ${user.hasVideo ? 'inline-block' : 'none'}"></i>
+                </div>
+            `;
+            
+            elements.usersList.appendChild(userElement);
+        }
+
+        function removeUserFromList(userId) {
+            const userElement = document.querySelector(`.user-item[data-user-id="${userId}"]`);
+            if (userElement) {
+                userElement.remove();
+            }
+        }
+
+        // ========== MULTI-TAB ==============
+        function addNewTab() {
+            let name = prompt("Enter file name (no spaces, e.g. script.py):", "");
+            if (!name) return;
+            if (files[name]) {
+                alert("File/tab already exists!");
+                return;
+            }
+            
+            // Guess language by extension
+            let lang = "js";
+            if (name.endsWith(".py")) lang = "py";
+            else if (name.endsWith(".cpp")) lang = "cpp";
+            else if (name.endsWith(".c")) lang = "c";
+            else if (name.endsWith(".java")) lang = "java";
+            
+            files[name] = {
+                content: "",
+                language: lang,
+                unsavedChanges: false,
+                output: "",
+                input: "",
+            };
+            
+            createTab(name);
+            switchToFile(name);
+        }
+
+        function createTab(name) {
+            const tab = document.createElement("div");
+            tab.className = "editor-tab";
+            tab.dataset.filename = name;
+            tab.innerHTML = `${name} <span class="close-tab" onclick="closeTab(event, '${name}')">&times;</span>`;
+            tab.onclick = () => switchToFile(name);
+            elements.editorTabs.appendChild(tab);
+        }
+
+        function switchToFile(name) {
+            if (!files[name]) return;
+            currentFile = name;
+            
+            // Update tab UI
+            Array.from(elements.editorTabs.children).forEach((tab) =>
+                tab.classList.toggle("active", tab.dataset.filename === name)
+            );
+            
+            elements.codeEditor.value = files[name].content;
+            elements.languageSelect.value = files[name].language;
+            elements.currentFileName.textContent = `${name}.${files[name].language}`;
+        }
+
+        function closeTab(e, name) {
+            e.stopPropagation();
+            if (name === "main") {
+                alert("Cannot close main tab");
+                return;
+            }
+            
+            delete files[name];
+            document.querySelector(`.editor-tab[data-filename="${name}"]`).remove();
+            
+            if (currentFile === name) {
+                const next = Object.keys(files)[0];
+                switchToFile(next);
+            }
+        }
+
+        // ========== CODE EDITING, MULTI-CURSOR ==========
+        function handleCodeChange() {
+            if (!currentRoom) return;
+            
+            files[currentFile].content = elements.codeEditor.value;
+            
+            socket.emit("code-change", {
+                roomId: currentRoom,
+                code: elements.codeEditor.value,
+                cursorPosition: elements.codeEditor.selectionStart,
+                filename: currentFile,
+                language: files[currentFile].language,
+                userName: currentUserName,
+            });
+            
+            updateUserCursor(socket.id, elements.codeEditor.selectionStart, currentUserName, myColor);
+        }
+
+        function updateCursorPosition() {
+            lastCursorPosition = elements.codeEditor.selectionStart;
+            
+            if (currentRoom) {
+                socket.emit("cursor-move", {
+                    roomId: currentRoom,
+                    cursorPosition: lastCursorPosition,
+                    userName: currentUserName
+                });
+            }
+            
+            updateUserCursor(socket.id, lastCursorPosition, currentUserName, myColor);
+        }
+
+        function updateUserCursor(userId, position, userName, color) {
+            const cursorContainer = document.getElementById("cursor-container");
+            let cursor = userCursors.get(userId);
+            
+            if (!cursor) {
+                cursor = document.createElement("div");
+                cursor.className = "user-cursor";
+                cursor.style.backgroundColor = color || myColor;
+                
+                const label = document.createElement("div");
+                label.className = "cursor-label";
+                label.textContent = userName;
+                label.style.backgroundColor = color || myColor;
+                
+                cursor.appendChild(label);
+                cursorContainer.appendChild(cursor);
+                userCursors.set(userId, cursor);
+            }
+            
+            // Calculate position
+            const textBefore = elements.codeEditor.value.substring(0, position);
+            const lines = textBefore.split("\n");
+            const lineNumber = lines.length;
+            const column = lines[lines.length - 1].length;
+            
+            const lineHeight = 20;
+            const charWidth = 8;
+            const top = (lineNumber - 1) * lineHeight + 15;
+            const left = column * charWidth + 15;
+            
+            cursor.style.top = top + "px";
+            cursor.style.left = left + "px";
+            cursor.style.backgroundColor = color || myColor;
+            cursor.firstChild.style.backgroundColor = color || myColor;
+        }
+
+        function removeUserCursor(userId) {
+            const cursor = userCursors.get(userId);
+            if (cursor) {
+                cursor.remove();
+                userCursors.delete(userId);
+            }
+        }
+
+        function handleUserCursorMove(data) {
+            if (data.userId !== socket.id) {
+                updateUserCursor(data.userId, data.cursorPosition, data.userName, data.color);
+            }
+        }
+
+        function handleCodeUpdate(data) {
+            if (data.from === socket.id) return;
+            
+            if (data.filename === currentFile) {
+                elements.codeEditor.value = data.code;
+                files[currentFile].content = data.code;
+            }
+            
+            if (data.language && files[data.filename]) {
+                files[data.filename].language = data.language;
+                
+                if (data.filename === currentFile) {
+                    elements.languageSelect.value = data.language;
+                }
+            }
+            
+            if (data.cursorPosition) {
+                updateUserCursor(data.from, data.cursorPosition, data.userName, data.color);
+            }
+        }
+
+        // ========== LANGUAGE SELECT, PER-TAB ==========
+        function handleLanguageChange() {
+            files[currentFile].language = elements.languageSelect.value;
+        }
+
+        // ========== RUN CODE (PER-TAB!) ==========
+        async function runCode() {
+            const code = elements.codeEditor.value;
+            const language = files[currentFile].language;
+            
+            elements.outputContent.innerHTML = "";
+            addOutputMessage(`[${new Date().toLocaleTimeString()}] Running ${language.toUpperCase()} code...`, "console-log");
+            
+            try {
+                const response = await fetch("/compile", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        code: code,
+                        lang: language,
+                        filename: currentFile,
+                    }),
+                });
+                
+                const data = await response.json();
+                files[currentFile].output = data.output;
+                
+                if (data.success) {
+                    addOutputMessage(data.output, "console-log");
+                    addOutputMessage("✓ Code executed successfully", "console-log");
+                } else {
+                    addOutputMessage(data.output, "console-error");
+                }
+            } catch (error) {
+                addOutputMessage(`✗ Error: ${error.message}`, "console-error");
+            }
+        }
+
+        // ========== AI ASSISTANT ==========
+        async function aiAction(action) {
+            if (isAIProcessing) {
+                addChatMessage("🤖 Please wait, I'm still processing your previous request...", "system");
+                return;
+            }
+            
+            if (!currentRoom) {
+                addChatMessage("🤖 Please join a room first to use AI features.", "system");
+                return;
+            }
+            
+            const code = getSelectedCodeOrAll();
+            
+            if (!code.trim() && action !== "generate") {
+                addChatMessage("🤖 Please select some code or write code for me to help with.", "system");
+                return;
+            }
+            
+            isAIProcessing = true;
+            addChatMessage(`🤖 ${getActionEmoji(action)} ${action.charAt(0).toUpperCase() + action.slice(1)}ing your code...`, "system");
+            
+            socket.emit("ai-request", {
+                roomId: currentRoom,
+                action: action,
+                code: code,
+                userName: currentUserName,
+            });
+        }
+
+        function getSelectedCodeOrAll() {
+            const ed = elements.codeEditor;
+            return ed.value.substring(ed.selectionStart, ed.selectionEnd) || ed.value;
+        }
+
+        function getActionEmoji(action) {
+            switch (action) {
+                case "explain":
+                    return "💡";
+                case "optimize":
+                    return "⚡";
+                case "debug":
+                    return "🐞";
+                case "generate":
+                    return "✨";
+                default:
+                    return "🤖";
+            }
+        }
+
+        function handleAIResponse(data) {
+            isAIProcessing = false;
+            
+            if (data.answer) {
+                addChatMessage(`🤖 ${data.answer}`, "ai");
+            } else if (data.error) {
+                addChatMessage(`🤖 ${data.error}`, "system");
+            } else {
+                addChatMessage("🤖 No response from AI.", "system");
+            }
+        }
+
+        // ========== VIDEO CALL (MULTI-USER) =============
+        async function startVideoCall() {
+            try {
+                localStream = await navigator.mediaDevices.getUserMedia({
+                    video: { width: 640, height: 480 },
+                    audio: true,
+                });
+                
+                elements.localVideo.srcObject = localStream;
+                elements.videoArea.classList.add("active");
+                elements.startVideoBtn.style.display = "none";
+                elements.leaveVideoBtn.style.display = "inline-block";
+                elements.muteBtn.disabled = false;
+                elements.videoBtn.disabled = false;
+                elements.screenBtn.disabled = false;
+                
+                // Notify others about video status
+                socket.emit("user-video-status", {
+                    roomId: currentRoom,
+                    hasVideo: true,
+                    userName: currentUserName,
+                });
+                
+                addChatMessage("📹 You started a video call", "system");
+            } catch (error) {
+                console.error("Error accessing media devices:", error);
+                addChatMessage("❌ Failed to start video call", "system");
+            }
+        }
+
+        function leaveVideoCall() {
+            if (localStream) {
+                localStream.getTracks().forEach((t) => t.stop());
+                localStream = null;
+            }
+            
+            Object.values(peerConnections).forEach((pc) => pc.close());
+            Object.keys(peerConnections).forEach((k) => delete peerConnections[k]);
+            Object.keys(remoteStreams).forEach((k) => delete remoteStreams[k]);
+            
+            const videoArea = document.querySelector(".video-area");
+            Array.from(videoArea.querySelectorAll("video")).forEach((v) => {
+                if (v.id !== "localVideo") v.remove();
+            });
+            
+            socket.emit("user-video-status", {
+                roomId: currentRoom,
+                hasVideo: false,
+                userName: currentUserName,
+            });
+            
+            elements.videoArea.classList.remove("active");
+            elements.startVideoBtn.style.display = "inline-block";
+            elements.leaveVideoBtn.style.display = "none";
+            elements.muteBtn.disabled = true;
+            elements.videoBtn.disabled = true;
+            elements.screenBtn.disabled = true;
+            
+            addChatMessage("📹 You left the video call", "system");
+        }
+
+        async function createPeerConnection(peerId) {
+            if (peerConnections[peerId]) return peerConnections[peerId];
+            
+            const pc = new RTCPeerConnection({
+                iceServers: [
+                    { urls: "stun:stun.l.google.com:19302" },
+                    { urls: "stun:stun1.l.google.com:19302" },
+                ],
+            });
+
+            // Add local tracks
+            if (localStream) {
+                localStream.getTracks().forEach((track) => {
+                    pc.addTrack(track, localStream);
+                });
+            }
+
+            // Handle remote stream
+            pc.ontrack = (event) => {
+                const remoteStream = event.streams[0];
+                if (!remoteStreams[peerId]) {
+                    remoteStreams[peerId] = remoteStream;
+                    
+                    // Create new video element for each remote user
+                    const videoContainer = document.createElement("div");
+                    videoContainer.className = "video-container";
+                    videoContainer.innerHTML = `
+                        <video class="remote-video" id="remoteVideo-${peerId}" autoplay playsinline></video>
+                        <div class="video-label">User ${peerId.substring(0, 8)}</div>
+                    `;
+                    elements.videoArea.appendChild(videoContainer);
+                    
+                    document.getElementById(`remoteVideo-${peerId}`).srcObject = remoteStream;
+                }
+            };
+
+            pc.onicecandidate = (event) => {
+                if (event.candidate) {
+                    socket.emit("ice-candidate", {
+                        to: peerId,
+                        candidate: event.candidate,
+                        roomId: currentRoom,
+                    });
+                }
+            };
+
+            // Create and send offer
+            const offer = await pc.createOffer();
+            await pc.setLocalDescription(offer);
+            
+            socket.emit("webrtc-offer", {
+                to: peerId,
+                offer: offer,
+                roomId: currentRoom,
+            });
+
+            peerConnections[peerId] = pc;
+            return pc;
+        }
+
+        // WebRTC signaling handlers
+        async function handleWebRTCOffer(data) {
+            const { from, offer } = data;
+            let pc = peerConnections[from];
+            
+            if (!pc) {
+                pc = new RTCPeerConnection({
+                    iceServers: [
+                        { urls: "stun:stun.l.google.com:19302" },
+                        { urls: "stun:stun1.l.google.com:19302" },
+                    ],
+                });
+                
+                if (localStream) {
+                    localStream.getTracks().forEach((track) => {
+                        pc.addTrack(track, localStream);
+                    });
+                }
+                
+                pc.ontrack = (event) => {
+                    const remoteStream = event.streams[0];
+                    if (!remoteStreams[from]) {
+                        remoteStreams[from] = remoteStream;
+                        
+                        // Create new video element for each remote user
+                        const videoContainer = document.createElement("div");
+                        videoContainer.className = "video-container";
+                        videoContainer.innerHTML = `
+                            <video class="remote-video" id="remoteVideo-${from}" autoplay playsinline></video>
+                            <div class="video-label">User ${from.substring(0, 8)}</div>
+                        `;
+                        elements.videoArea.appendChild(videoContainer);
+                        
+                        document.getElementById(`remoteVideo-${from}`).srcObject = remoteStream;
+                    }
+                };
+                
+                pc.onicecandidate = (event) => {
+                    if (event.candidate) {
+                        socket.emit("ice-candidate", {
+                            to: from,
+                            candidate: event.candidate,
+                            roomId: currentRoom,
+                        });
+                    }
+                };
+                
+                peerConnections[from] = pc;
+            }
+            
+            await pc.setRemoteDescription(offer);
+            const answer = await pc.createAnswer();
+            await pc.setLocalDescription(answer);
+            
+            socket.emit("webrtc-answer", {
+                to: from,
+                answer: answer,
+                roomId: currentRoom,
+            });
+        }
+
+        async function handleWebRTCAnswer(data) {
+            const { from, answer } = data;
+            const pc = peerConnections[from];
+            
+            if (pc) {
+                await pc.setRemoteDescription(answer);
+            }
+        }
+
+        function handleICECandidate(data) {
+            const { from, candidate } = data;
+            const pc = peerConnections[from];
+            
+            if (pc && candidate) {
+                pc.addIceCandidate(candidate);
+            }
+        }
+
+        function handleUserVideoUpdate(data) {
+            const userElement = document.querySelector(`.user-item[data-user-id="${data.userId}"]`);
+            if (userElement) {
+                const videoIcon = userElement.querySelector(".fa-video");
+                if (videoIcon) {
+                    videoIcon.style.display = data.hasVideo ? "inline-block" : "none";
+                }
+            }
+        }
+
+        function toggleMute() {
+            if (!localStream) return;
+            
+            const audioTracks = localStream.getAudioTracks();
+            if (audioTracks.length > 0) {
+                isMuted = !isMuted;
+                audioTracks[0].enabled = !isMuted;
+                
+                elements.muteBtn.innerHTML = isMuted ? 
+                    '<i class="fas fa-microphone-slash"></i>' : 
+                    '<i class="fas fa-microphone"></i>';
+                
+                elements.muteVideoBtn.innerHTML = isMuted ? 
+                    '<i class="fas fa-microphone-slash"></i>' : 
+                    '<i class="fas fa-microphone"></i>';
+                
+                addChatMessage(isMuted ? 'You muted your microphone' : 'You unmuted your microphone', "system");
+            }
+        }
+
+        function toggleVideo() {
+            if (!localStream) return;
+            
+            const videoTracks = localStream.getVideoTracks();
+            if (videoTracks.length > 0) {
+                isVideoOff = !isVideoOff;
+                videoTracks[0].enabled = !isVideoOff;
+                
+                elements.videoBtn.innerHTML = isVideoOff ? 
+                    '<i class="fas fa-video-slash"></i>' : 
+                    '<i class="fas fa-video"></i>';
+                
+                elements.videoToggleBtn.innerHTML = isVideoOff ? 
+                    '<i class="fas fa-video-slash"></i>' : 
+                    '<i class="fas fa-video"></i>';
+                
+                addChatMessage(isVideoOff ? 'You turned off your camera' : 'You turned on your camera', "system");
+            }
+        }
+
+        async function shareScreen() {
+            try {
+                const screenStream = await navigator.mediaDevices.getDisplayMedia({ 
+                    video: true,
+                    audio: true 
+                });
+                
+                // Replace the video track in local stream and all peer connections
+                const videoTrack = screenStream.getVideoTracks()[0];
+                
+                if (localStream) {
+                    const currentVideoTrack = localStream.getVideoTracks()[0];
+                    localStream.removeTrack(currentVideoTrack);
+                    localStream.addTrack(videoTrack);
+                    
+                    // Replace track in all peer connections
+                    Object.values(peerConnections).forEach(pc => {
+                        const sender = pc.getSenders().find(s => 
+                            s.track && s.track.kind === 'video'
+                        );
+                        if (sender) {
+                            sender.replaceTrack(videoTrack);
+                        }
+                    });
+                    
+                    // Handle when the user stops sharing the screen
+                    videoTrack.onended = async () => {
+                        const userVideoStream = await navigator.mediaDevices.getUserMedia({ 
+                            video: true 
+                        });
+                        const userVideoTrack = userVideoStream.getVideoTracks()[0];
+                        
+                        localStream.removeTrack(videoTrack);
+                        localStream.addTrack(userVideoTrack);
+                        
+                        Object.values(peerConnections).forEach(pc => {
+                            const sender = pc.getSenders().find(s => 
+                                s.track && s.track.kind === 'video'
+                            );
+                            if (sender) {
+                                sender.replaceTrack(userVideoTrack);
+                            }
+                        });
+                        
+                        userVideoStream.getTracks().forEach(track => track.stop());
+                    };
+                }
+                
+                addChatMessage('You started screen sharing', "system");
+            } catch (error) {
+                console.error('Error sharing screen:', error);
+                addChatMessage('Failed to share screen', "system");
+            }
+        }
+
+        // ========== CHAT ==========
+        function sendChatMessage() {
+            if (!currentRoom || !currentUserName) return;
+            
+            const msg = elements.chatInput.value.trim();
+            if (!msg) return;
+            
+            socket.emit("chat-message", {
+                roomId: currentRoom,
+                userName: currentUserName,
+                message: msg,
+            });
+            
+            addChatMessage(`You: ${msg}`, "user");
+            elements.chatInput.value = "";
+        }
+
+        function handleChatMessage(data) {
+            addChatMessage(`${data.userName}: ${data.message}`, "remote");
+        }
+
+        function addChatMessage(msg, type = "system") {
+            const div = document.createElement("div");
+            div.className = `message ${type}`;
+            div.textContent = msg;
+            elements.chatMessages.appendChild(div);
+            elements.chatMessages.scrollTop = elements.chatMessages.scrollHeight;
+        }
+
+        // ========== OUTPUT ==========
+        function addOutputMessage(msg, type = "console-log") {
+            const div = document.createElement("div");
+            div.className = type;
+            div.textContent = msg;
+            elements.outputContent.appendChild(div);
+            elements.outputContent.scrollTop = elements.outputContent.scrollHeight;
+        }
+
+        function clearOutput() {
+            elements.outputContent.innerHTML = "";
+        }
+
+        function downloadCode() {
+            const code = elements.codeEditor.value;
+            const language = files[currentFile].language;
+            const blob = new Blob([code], { type: 'text/plain' });
+            const url = URL.createObjectURL(blob);
+            
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `${currentFile}.${language}`;
+            a.click();
+            
+            URL.revokeObjectURL(url);
+        }
+
+        // ========== SOCKET EVENT HANDLERS ==========
+        function handleSocketConnect() {
+            elements.connectionStatus.classList.add("connected");
+            elements.connectionStatus.nextElementSibling.textContent = "Connected";
+            addChatMessage("Connected to server", "system");
+        }
+
+        function handleSocketDisconnect() {
+            elements.connectionStatus.classList.remove("connected");
+            elements.connectionStatus.nextElementSibling.textContent = "Disconnected";
+            addChatMessage("Disconnected from server", "system");
+        }
+
+        // ========== OTHER INIT ==========
+        document.addEventListener("DOMContentLoaded", init);
+    </script>
+</body>
+</html>
+
